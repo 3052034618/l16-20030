@@ -2,14 +2,16 @@
 LZ77 + 霍夫曼压缩命令行工具
 
 用法:
-  python lz77cli.py c  <input> [<output>]     压缩
-  python lz77cli.py d  <input> [<output>]     解压
-  python lz77cli.py t  <input> [<output>]     往返测试(压完立刻解, 比较一致性)
-  python lz77cli.py i  <compressed>            查看压缩文件信息
+  python lz77cli.py c  <input> [<output>]          压缩
+  python lz77cli.py d  <input> [<output>]          解压
+  python lz77cli.py t  <input>                      往返测试(压+解, 内存比对)
+  python lz77cli.py v  <compressed> <original>      校验: 解到临时文件, 比哈希
+  python lz77cli.py i  <compressed>                 查看压缩文件信息
 
 示例:
   python lz77cli.py c myfile.txt myfile.lz77
   python lz77cli.py d myfile.lz77 myfile.txt.restored
+  python lz77cli.py v myfile.lz77 myfile.txt
 """
 
 import os
@@ -17,12 +19,25 @@ import sys
 import time
 import argparse
 import struct
+import tempfile
+import hashlib
 
 from compressor import (
     compress_file, decompress_file,
     compress_bytes, decompress_bytes,
     MAGIC, VERSION, _FILE_HEADER_FMT, _FILE_HEADER_SIZE,
 )
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            chunk = f.read(64 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _human(n: float, suffix: str = 'B') -> str:
@@ -159,6 +174,51 @@ def cmd_info(args):
     return 0
 
 
+def cmd_verify(args):
+    compressed = args.compressed
+    original = args.original
+    if not os.path.isfile(compressed):
+        print(f"error: compressed file not found: {compressed}", file=sys.stderr)
+        return 2
+    if not os.path.isfile(original):
+        print(f"error: original file not found: {original}", file=sys.stderr)
+        return 2
+
+    orig_hash = _sha256_file(original)
+
+    t0 = time.time()
+    ok = True
+    restored_hash = ""
+    try:
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            decompress_file(compressed, tmp_path)
+            restored_hash = _sha256_file(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception as e:
+        ok = False
+        err_msg = str(e)
+    dt = time.time() - t0
+
+    match = ok and (restored_hash == orig_hash)
+
+    print(f"[校验结果]  {'PASS ✓' if match else 'FAIL ✗'}")
+    print(f"  原文件:      {original}")
+    print(f"  压缩包:      {compressed}")
+    print(f"  原文件哈希:  {orig_hash}")
+    if ok:
+        print(f"  还原后哈希:  {restored_hash}")
+    else:
+        print(f"  还原后哈希:  (解压失败: {err_msg})")
+    print(f"  耗时:        {dt:.3f} s")
+    return 0 if match else 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog='lz77cli',
@@ -176,10 +236,15 @@ def main(argv=None):
     pd.add_argument('output', nargs='?', default=None)
     pd.set_defaults(func=cmd_decompress)
 
-    pt = sub.add_parser('t', help='往返测试(压缩+解压+一致性校验)')
+    pt = sub.add_parser('t', help='往返测试(压缩+解压+内存一致性校验)')
     pt.add_argument('input')
     pt.add_argument('output', nargs='?', default=None)
     pt.set_defaults(func=cmd_test)
+
+    pv = sub.add_parser('v', aliases=['verify'], help='校验压缩包: 解到临时文件, 与原文件比哈希')
+    pv.add_argument('compressed')
+    pv.add_argument('original')
+    pv.set_defaults(func=cmd_verify)
 
     pi = sub.add_parser('i', help='查看压缩文件信息')
     pi.add_argument('input')

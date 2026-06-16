@@ -19,6 +19,7 @@ from compressor import (
     compress_bytes, decompress_bytes,
     compress_file, decompress_file,
     compress_stream, decompress_stream,
+    _FILE_HEADER_SIZE,
 )
 import lz77cli
 
@@ -111,20 +112,45 @@ def run():
         test_roundtrip(_make_text_like(200_000), '文本类 200K')
 
     def t_corrupt():
-        good = compress_bytes(b'Hello World')
+        good = compress_bytes(b'Hello World' * 100)
+        refused = 0
         cases = [
             (b'', '空压缩流'),
             (b'XXXX', '错误magic'),
-            (good[:5], '截断头'),
+            (good[:5], '截断文件头'),
             (b'XXXX' + good[4:], 'magic被篡改'),
-            (good[:-1], '数据截断尾'),
+            (good[:-1], '数据尾部截断'),
+            (good + b'\x00\x00\x00', '尾部追加垃圾'),
         ]
+
+        import io as _io
+        src = _io.BytesIO(good)
+        data = bytearray(good)
+
+        pos = _FILE_HEADER_SIZE + 4
+        if len(data) > pos + 4:
+            orig_size = struct.unpack('<I', data[pos:pos+4])[0]
+            tampered = bytearray(data)
+            struct.pack_into('<I', tampered, pos, orig_size + 1)
+            cases.append((bytes(tampered), '块原始大小被改大'))
+
+        pos = _FILE_HEADER_SIZE + 4
+        if len(data) > pos + 8:
+            comp_size = struct.unpack('<I', data[pos+4:pos+8])[0]
+            tampered = bytearray(data)
+            struct.pack_into('<I', tampered, pos + 4, comp_size + 10)
+            cases.append((bytes(tampered), '块压缩大小被改大'))
+
         for corrupted, label in cases:
             try:
                 decompress_bytes(corrupted)
-                raise AssertionError(f"应当拒绝 {label}")
+                raise AssertionError(f"应当拒绝 [{label}]，但解压成功了")
             except (ValueError, IndexError, struct.error):
-                pass
+                refused += 1
+
+        if refused != len(cases):
+            raise AssertionError(f"只拒绝了 {refused}/{len(cases)} 个坏包")
+        print(f"    (共 {len(cases)} 种损坏全部被正确拒绝)")
 
     def t_stream():
         data = _make_text_like(400_000)
@@ -189,6 +215,8 @@ def run():
             assert_eq(lz77cli.main(['c', sp, cp]), 0, 'CLI压缩')
             assert_eq(lz77cli.main(['i', cp]), 0, 'CLI info')
             assert_eq(lz77cli.main(['d', cp, dp]), 0, 'CLI解压')
+            assert_eq(lz77cli.main(['v', cp, sp]), 0, 'CLI verify')
+            assert_eq(lz77cli.main(['verify', cp, sp]), 0, 'CLI verify别名')
             with open(dp, 'rb') as f:
                 restored = f.read()
             assert_eq(restored, data, 'CLI往返不一致')

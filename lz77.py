@@ -176,41 +176,52 @@ class LZ77Encoder:
 class LZ77Decoder:
     """
     流式 LZ77 解码器。
-    每次 feed() 喂入一批 token，产出对应的原始字节。
-    内部保留完整历史输出（以正确回拷引用，内存占用等于已解压大小）。
+    每次 feed() 喂入一批 token，返回已经"滑出窗口"、可安全写入输出的字节。
+    内部仅保留最近 WINDOW_SIZE 字节历史用于回拷引用，内存恒定 ~32KB。
+    finish() 返回窗口内剩余的所有字节（最后 flush）。
     """
 
     def __init__(self):
-        self._output: bytearray = bytearray()
+        self._window: bytearray = bytearray()
+        self._total_flushed: int = 0
 
     def feed(self, tokens: List[Token]) -> bytes:
         if not tokens:
             return b''
         for tok in tokens:
             if tok.is_literal:
-                self._output.append(tok.literal)
+                self._window.append(tok.literal)
             else:
                 dist = tok.distance
                 length = tok.length
-                if dist <= 0 or dist > len(self._output):
+                if dist <= 0 or dist > len(self._window):
                     raise ValueError(
                         f"Invalid LZ77 reference: distance={dist}, "
-                        f"output_len={len(self._output)}"
+                        f"window_len={len(self._window)}"
                     )
                 if length <= 0 or length > LOOKAHEAD_SIZE:
                     raise ValueError(f"Invalid LZ77 reference length: {length}")
-                src_start = len(self._output) - dist
+                src_start = len(self._window) - dist
                 for i in range(length):
-                    self._output.append(self._output[src_start + i])
-        start = len(self._output)
-        return bytes(self._output)
+                    self._window.append(self._window[src_start + i])
+
+        if len(self._window) > WINDOW_SIZE:
+            drop = len(self._window) - WINDOW_SIZE
+            out = bytes(self._window[:drop])
+            self._window = self._window[drop:]
+            self._total_flushed += drop
+            return out
+        return b''
 
     def finish(self) -> bytes:
-        return bytes(self._output)
+        out = bytes(self._window)
+        self._total_flushed += len(self._window)
+        self._window = bytearray()
+        return out
 
     @property
-    def output_buffer(self) -> bytes:
-        return bytes(self._output)
+    def total_output_bytes(self) -> int:
+        return self._total_flushed + len(self._window)
 
 
 def lz77_compress(data: bytes) -> List[Token]:
@@ -222,5 +233,7 @@ def lz77_compress(data: bytes) -> List[Token]:
 
 def lz77_decompress(tokens: List[Token]) -> bytes:
     dec = LZ77Decoder()
-    dec.feed(tokens)
-    return dec.finish()
+    out = bytearray()
+    out.extend(dec.feed(tokens))
+    out.extend(dec.finish())
+    return bytes(out)
