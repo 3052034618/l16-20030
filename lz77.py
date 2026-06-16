@@ -1,14 +1,13 @@
 """
 LZ77 压缩与解压模块
 
-核心概念：
-- 滑动窗口 (Sliding Window): 分为历史缓冲区（已处理的字节）和前瞻缓冲区（待处理的字节）
-- 最长匹配 (Longest Match): 在历史缓冲区中查找与前瞻缓冲区开头最相似的字节串
-- 哈希链 (Hash Chain): 通过哈希相同前缀的位置，加速匹配查找，避免暴力遍历
-- 最小匹配长度阈值 (Min Match Length): 短匹配编码开销大于收益，需设阈值
+参数：
+  WINDOW_SIZE    = 32768  滑动窗口大小（历史缓冲区）
+  LOOKAHEAD_SIZE = 258    前瞻缓冲区大小（最大匹配长度）
+  MIN_MATCH      = 3      最小匹配长度阈值
 """
 
-from typing import List, Tuple, Optional
+from typing import List, Tuple
 
 WINDOW_SIZE = 32768
 LOOKAHEAD_SIZE = 258
@@ -16,6 +15,7 @@ MIN_MATCH = 3
 HASH_BITS = 15
 HASH_SIZE = 1 << HASH_BITS
 HASH_MASK = HASH_SIZE - 1
+MAX_CHAIN = 4096
 
 
 def _hash3(data: bytes, pos: int) -> int:
@@ -50,95 +50,177 @@ class Token:
                 self.length == other.length)
 
 
-def lz77_compress(data: bytes) -> List[Token]:
+class LZ77Encoder:
     """
-    LZ77 压缩：将字节流转换为 Token 序列（字面量或引用）。
-
-    使用哈希链加速匹配查找：
-    1. 对每个位置，计算前3字节的哈希值
-    2. 相同哈希值的历史位置通过链表连接（prev数组）
-    3. 查找匹配时只需沿哈希链遍历候选位置，而非整个窗口
+    流式 LZ77 编码器。
+    每次 feed() 喂入一块原始字节，内部保留跨块的滑动窗口历史和哈希链。
+    finish() 后输出最终 token。
     """
-    if not data:
-        return []
 
-    n = len(data)
-    tokens: List[Token] = []
+    def __init__(self):
+        self._buffer: bytearray = bytearray()
+        self._pos: int = 0
+        self._head: List[int] = [-1] * HASH_SIZE
+        self._prev: List[int] = []
+        self._tokens: List[Token] = []
+        self._total_in: int = 0
 
-    head: List[int] = [-1] * HASH_SIZE
-    prev: List[int] = [-1] * n
+    def _ensure_prev_capacity(self, n: int):
+        cap = len(self._prev)
+        if n > cap:
+            extra = n - cap
+            self._prev.extend([-1] * extra)
 
-    pos = 0
-    while pos < n:
-        window_start = max(0, pos - WINDOW_SIZE)
+    def _advance_window(self):
+        if self._pos > WINDOW_SIZE * 2:
+            drop = self._pos - WINDOW_SIZE
+            self._buffer = self._buffer[drop:]
+            self._pos -= drop
 
-        best_dist = 0
-        best_len = 0
+            new_prev: List[int] = [-1] * len(self._buffer)
+            for old_i in range(drop, len(self._prev)):
+                new_i = old_i - drop
+                if new_i >= 0 and new_i < len(new_prev):
+                    p = self._prev[old_i]
+                    new_prev[new_i] = p - drop if p >= drop else -1
+            self._prev = new_prev
 
-        if pos + MIN_MATCH <= n:
-            h = _hash3(data, pos)
-            chain_pos = head[h]
+            for i in range(HASH_SIZE):
+                if self._head[i] >= drop:
+                    self._head[i] -= drop
+                else:
+                    self._head[i] = -1
+
+    def feed(self, chunk: bytes) -> List[Token]:
+        if not chunk:
+            return []
+        self._total_in += len(chunk)
+        self._buffer.extend(chunk)
+        self._ensure_prev_capacity(len(self._buffer))
+
+        out_tokens: List[Token] = []
+        n = len(self._buffer)
+
+        while self._pos < n - (MIN_MATCH - 1):
+            window_start = max(0, self._pos - WINDOW_SIZE)
+            if self._pos + MIN_MATCH > n:
+                break
+
+            h = _hash3(bytes(self._buffer), self._pos)
+            chain_pos = self._head[h]
             chain_count = 0
-            MAX_CHAIN = 4096
+
+            best_len = 0
+            best_dist = 0
+            max_possible = min(LOOKAHEAD_SIZE, n - self._pos)
 
             while chain_pos != -1 and chain_count < MAX_CHAIN:
                 if chain_pos < window_start:
                     break
-                if data[chain_pos] == data[pos]:
-                    match_len = 1
-                    max_possible = min(LOOKAHEAD_SIZE, n - pos)
-                    while (match_len < max_possible and
-                           data[chain_pos + match_len] == data[pos + match_len]):
-                        match_len += 1
-                    if match_len > best_len:
-                        best_len = match_len
-                        best_dist = pos - chain_pos
+                if self._buffer[chain_pos] == self._buffer[self._pos]:
+                    ml = 1
+                    while ml < max_possible:
+                        if chain_pos + ml < self._pos:
+                            if self._buffer[chain_pos + ml] != self._buffer[self._pos + ml]:
+                                break
+                        else:
+                            if self._buffer[self._pos + (ml % (self._pos - chain_pos))] != self._buffer[self._pos + ml]:
+                                break
+                        ml += 1
+                    if ml > best_len:
+                        best_len = ml
+                        best_dist = self._pos - chain_pos
                         if best_len == max_possible:
                             break
-                chain_pos = prev[chain_pos]
+                chain_pos = self._prev[chain_pos]
                 chain_count += 1
 
-        if best_len >= MIN_MATCH:
-            tokens.append(Token(False, distance=best_dist, length=best_len))
-            for i in range(best_len):
-                if pos + i + MIN_MATCH <= n:
-                    h = _hash3(data, pos + i)
-                    prev[pos + i] = head[h]
-                    head[h] = pos + i
-            pos += best_len
-        else:
-            tokens.append(Token(True, literal=data[pos]))
-            if pos + MIN_MATCH <= n:
-                h = _hash3(data, pos)
-                prev[pos] = head[h]
-                head[h] = pos
-            pos += 1
+            if best_len >= MIN_MATCH:
+                out_tokens.append(Token(False, distance=best_dist, length=best_len))
+                for i in range(best_len):
+                    p = self._pos + i
+                    if p + MIN_MATCH <= n:
+                        hh = _hash3(bytes(self._buffer), p)
+                        self._prev[p] = self._head[hh]
+                        self._head[hh] = p
+                self._pos += best_len
+            else:
+                out_tokens.append(Token(True, literal=self._buffer[self._pos]))
+                if self._pos + MIN_MATCH <= n:
+                    hh = _hash3(bytes(self._buffer), self._pos)
+                    self._prev[self._pos] = self._head[hh]
+                    self._head[hh] = self._pos
+                self._pos += 1
 
-    return tokens
+            if self._pos > WINDOW_SIZE * 2:
+                self._advance_window()
+                n = len(self._buffer)
+
+        self._tokens.extend(out_tokens)
+        return out_tokens
+
+    def finish(self) -> List[Token]:
+        tail_tokens: List[Token] = []
+        n = len(self._buffer)
+        while self._pos < n:
+            tail_tokens.append(Token(True, literal=self._buffer[self._pos]))
+            self._pos += 1
+        self._tokens.extend(tail_tokens)
+        return tail_tokens
+
+    @property
+    def total_input_bytes(self) -> int:
+        return self._total_in
+
+
+class LZ77Decoder:
+    """
+    流式 LZ77 解码器。
+    每次 feed() 喂入一批 token，产出对应的原始字节。
+    内部保留完整历史输出（以正确回拷引用，内存占用等于已解压大小）。
+    """
+
+    def __init__(self):
+        self._output: bytearray = bytearray()
+
+    def feed(self, tokens: List[Token]) -> bytes:
+        if not tokens:
+            return b''
+        for tok in tokens:
+            if tok.is_literal:
+                self._output.append(tok.literal)
+            else:
+                dist = tok.distance
+                length = tok.length
+                if dist <= 0 or dist > len(self._output):
+                    raise ValueError(
+                        f"Invalid LZ77 reference: distance={dist}, "
+                        f"output_len={len(self._output)}"
+                    )
+                if length <= 0 or length > LOOKAHEAD_SIZE:
+                    raise ValueError(f"Invalid LZ77 reference length: {length}")
+                src_start = len(self._output) - dist
+                for i in range(length):
+                    self._output.append(self._output[src_start + i])
+        start = len(self._output)
+        return bytes(self._output)
+
+    def finish(self) -> bytes:
+        return bytes(self._output)
+
+    @property
+    def output_buffer(self) -> bytes:
+        return bytes(self._output)
+
+
+def lz77_compress(data: bytes) -> List[Token]:
+    enc = LZ77Encoder()
+    enc.feed(data)
+    enc.finish()
+    return enc._tokens
 
 
 def lz77_decompress(tokens: List[Token]) -> bytes:
-    """
-    LZ77 解压：将 Token 序列还原为字节流。
-
-    引用回拷的关键：当引用的距离 < 长度时，源区间与目标区间重叠，
-    此时不能一次性拷贝（会读到还没写入的位置），必须逐字节循环拷贝，
-    这样后面的字节会复制前面刚写好的字节，实现"自我复制"效果。
-    这正是 LZ77 能高效压缩重复模式（如 "aaaaa..."）的原因。
-    """
-    if not tokens:
-        return b''
-
-    output: List[int] = []
-
-    for tok in tokens:
-        if tok.is_literal:
-            output.append(tok.literal)
-        else:
-            dist = tok.distance
-            length = tok.length
-            src_start = len(output) - dist
-            for i in range(length):
-                output.append(output[src_start + i])
-
-    return bytes(output)
+    dec = LZ77Decoder()
+    dec.feed(tokens)
+    return dec.finish()

@@ -1,11 +1,22 @@
 """
-霍夫曼编码与解码模块
+规范霍夫曼编码 (Canonical Huffman) 模块
 
-核心概念：
-- 最优前缀码 (Optimal Prefix Code): 根据符号出现频率构建，高频符号短码、低频符号长码，
-  且任意码字不是另一码字的前缀，保证唯一可解。
-- 霍夫曼树构建: 使用优先队列（最小堆），每次合并两个最小频率的节点，自底向上构造。
-- 码表存储: 将符号到码字的映射表（或等价的树结构）随压缩数据一起存储，解压时重建。
+为什么选规范霍夫曼（Canonical）而不是直接存 (symbol, code, bits)：
+  1. 码长 (code length) 比完整码字更紧凑、更鲁棒
+  2. 码字完全由码长按规则重建，避免存码字时发生位宽/字节序不一致
+  3. 单符号、全零、极端偏斜等边界情况下表现稳定
+
+规范码重建规则：
+  - 按 码长升序 → 符号值升序 对所有出现的符号排序
+  - 第一个符号码字 = 0（补齐到其码长）
+  - 后续符号：前一个码字 +1，然后左移补齐到当前码长
+  - 保证前缀性质，且等价于原霍夫曼树的带权外部路径长度
+
+符号空间固定为 MAX_SYMBOL_SPACE = 513 (0..512)，覆盖：
+  - 0..255: 字面量字节
+  - 256:    引用起始标记
+  - 257..512: length-MIN_MATCH (共256档，对应 MIN_MATCH..LOOKAHEAD_SIZE)
+  - distance 拆成 hi/lo 两个字节，走 0..255 字面量符号
 """
 
 import heapq
@@ -13,6 +24,9 @@ import struct
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass, field
 from collections import Counter
+
+MAX_SYMBOL_SPACE = 513
+MAX_CODE_BITS = 24
 
 
 @dataclass(order=True)
@@ -43,136 +57,114 @@ def build_tree(freq: Dict[int, int]) -> Optional[HuffmanNode]:
     return heap[0]
 
 
-def build_code_table(root: HuffmanNode) -> Dict[int, Tuple[int, int]]:
-    table: Dict[int, Tuple[int, int]] = {}
+def _tree_to_code_lengths(root: HuffmanNode) -> Dict[int, int]:
+    lengths: Dict[int, int] = {}
 
-    def traverse(node: HuffmanNode, code: int, bits: int):
+    def _limit(bits: int) -> int:
+        return min(bits, MAX_CODE_BITS)
+
+    def traverse(node: HuffmanNode, bits: int):
         if node.is_leaf():
-            table[node.symbol] = (code, bits)
+            lengths[node.symbol] = _limit(bits) if bits > 0 else 1
             return
         if node.left:
-            traverse(node.left, (code << 1) | 0, bits + 1)
+            traverse(node.left, bits + 1)
         if node.right:
-            traverse(node.right, (code << 1) | 1, bits + 1)
-
-    if root and root.is_leaf():
-        table[root.symbol] = (0, 1)
-    elif root:
-        traverse(root, 0, 0)
-    return table
-
-
-def encode_symbols(symbols: List[int], code_table: Dict[int, Tuple[int, int]]) -> Tuple[bytes, int]:
-    """
-    对符号序列编码，返回 (编码后的字节数据, 总比特数)
-    """
-    output: List[int] = []
-    current_byte = 0
-    bits_filled = 0
-    total_bits = 0
-
-    for sym in symbols:
-        code, bits = code_table[sym]
-        total_bits += bits
-
-        code_bits_left = bits
-        while code_bits_left > 0:
-            space_in_byte = 8 - bits_filled
-            take = min(code_bits_left, space_in_byte)
-
-            shift = code_bits_left - take
-            partial = (code >> shift) & ((1 << take) - 1)
-
-            current_byte = (current_byte << take) | partial
-            bits_filled += take
-            code_bits_left -= take
-
-            if bits_filled == 8:
-                output.append(current_byte)
-                current_byte = 0
-                bits_filled = 0
-
-    if bits_filled > 0:
-        current_byte <<= (8 - bits_filled)
-        output.append(current_byte)
-
-    return bytes(output), total_bits
-
-
-def decode_symbols(data: bytes, total_bits: int, root: HuffmanNode) -> List[int]:
-    """
-    根据霍夫曼树从比特流解码符号序列
-    """
-    symbols: List[int] = []
+            traverse(node.right, bits + 1)
 
     if root.is_leaf():
-        sym = root.symbol
-        return [sym] * total_bits
-
-    node = root
-    bits_read = 0
-    i = 0
-    n = len(data)
-
-    while bits_read < total_bits and i < n:
-        byte = data[i]
-        for bit_pos in range(8):
-            if bits_read >= total_bits:
-                break
-            bit = (byte >> (7 - bit_pos)) & 1
-            bits_read += 1
-
-            if bit == 0:
-                node = node.left
-            else:
-                node = node.right
-
-            if node.is_leaf():
-                symbols.append(node.symbol)
-                node = root
-        i += 1
-
-    return symbols
+        lengths[root.symbol] = 1
+    else:
+        traverse(root, 0)
+    return lengths
 
 
-def serialize_code_table(code_table: Dict[int, Tuple[int, int]]) -> bytes:
+def _lengths_to_canonical_codes(lengths: Dict[int, int]) -> Dict[int, Tuple[int, int]]:
     """
-    将码表序列化为二进制格式，随压缩数据一起存储。
+    按规范霍夫曼规则，从码长重建每个符号的 (code, bits)。
 
-    格式:
-      - 4字节: 条目数 N
-      - 每个条目 4+4+4 = 12 字节:
-          symbol (4B), code (4B), bits (4B)
+    正确算法：
+      1. 按 码长升序 分组
+      2. 当前 code 从 0 开始
+      3. 进入每组前，code 左移 `当前码长 - 上一组码长` 位（首次进入时上一组视为0）
+      4. 组内按符号值升序依次分配 code, code+1, ...
+    这样保证前缀性质，不受码长是否连续影响。
     """
-    N = len(code_table)
-    parts: List[bytes] = [struct.pack('<I', N)]
-    for sym, (code, bits) in code_table.items():
-        parts.append(struct.pack('<III', sym & 0xFFFFFFFF,
-                                 code & 0xFFFFFFFF,
-                                 bits & 0xFFFFFFFF))
-    return b''.join(parts)
+    if not lengths:
+        return {}
+
+    by_len: Dict[int, List[int]] = {}
+    for sym, bl in lengths.items():
+        by_len.setdefault(bl, []).append(sym)
+
+    code_table: Dict[int, Tuple[int, int]] = {}
+    code = 0
+    prev_bl = 0
+    for bl in sorted(by_len.keys()):
+        if prev_bl > 0:
+            code <<= (bl - prev_bl)
+        syms = sorted(by_len[bl])
+        for sym in syms:
+            code_table[sym] = (code, bl)
+            code += 1
+        prev_bl = bl
+    return code_table
 
 
-def deserialize_code_table(data: bytes, offset: int) -> Tuple[Dict[int, Tuple[int, int]], int]:
-    """从字节流的 offset 处反序列化码表，返回 (code_table, 新的offset)"""
-    (N,) = struct.unpack_from('<I', data, offset)
-    offset += 4
-    table: Dict[int, Tuple[int, int]] = {}
-    for _ in range(N):
-        sym, code, bits = struct.unpack_from('<III', data, offset)
-        offset += 12
-        if sym >= 0x80000000:
-            sym -= 0x100000000
-        table[sym] = (code, bits)
-    return table, offset
+def compute_canonical_code_table(freq: Dict[int, int]) -> Dict[int, Tuple[int, int]]:
+    """由频率 → 霍夫曼树 → 码长 → 规范码字。对外主入口。"""
+    if not freq:
+        return {}
+    tree = build_tree(freq)
+    if tree is None:
+        return {}
+    lengths = _tree_to_code_lengths(tree)
+    return _lengths_to_canonical_codes(lengths)
 
 
-def code_table_to_tree(code_table: Dict[int, Tuple[int, int]]) -> HuffmanNode:
-    """从码表反向构建霍夫曼树（用于解码）"""
+def _pack_code_lengths(lengths: Dict[int, int]) -> bytes:
+    """
+    序列化码长表：
+      - 2B: 符号空间大小 (固定 MAX_SYMBOL_SPACE)
+      - 对每个 0..MAX_SYMBOL_SPACE-1 符号：
+          1B 码长 (0 表示该符号未出现)
+    这是最稳定、最易校验的存储方式，不怕任何频率分布。
+    """
+    buf = bytearray()
+    buf += struct.pack('<H', MAX_SYMBOL_SPACE)
+    for sym in range(MAX_SYMBOL_SPACE):
+        bl = lengths.get(sym, 0)
+        if bl > 255:
+            bl = 255
+        buf.append(bl)
+    return bytes(buf)
+
+
+def _unpack_code_lengths(data: bytes, offset: int) -> Tuple[Dict[int, int], int]:
+    (space_size,) = struct.unpack_from('<H', data, offset)
+    offset += 2
+    if space_size != MAX_SYMBOL_SPACE:
+        raise ValueError(f"Unexpected symbol space size: {space_size}, "
+                         f"expected {MAX_SYMBOL_SPACE}")
+    lengths: Dict[int, int] = {}
+    end = offset + MAX_SYMBOL_SPACE
+    if end > len(data):
+        raise ValueError("Truncated code-length table")
+    for sym in range(MAX_SYMBOL_SPACE):
+        bl = data[offset + sym]
+        if bl > 0:
+            lengths[sym] = bl
+    if not lengths:
+        raise ValueError("Empty Huffman code table")
+    return lengths, end
+
+
+def _lengths_to_decode_tree(lengths: Dict[int, int]) -> HuffmanNode:
+    """由码长（按规范霍夫曼规则）重建解码用霍夫曼树。"""
+    code_table = _lengths_to_canonical_codes(lengths)
     if len(code_table) == 1:
         sym = next(iter(code_table))
         return HuffmanNode(freq=0, symbol=sym)
-
     root = HuffmanNode(freq=0)
     for sym, (code, bits) in code_table.items():
         node = root
@@ -190,34 +182,157 @@ def code_table_to_tree(code_table: Dict[int, Tuple[int, int]]) -> HuffmanNode:
     return root
 
 
-def huffman_encode(symbols: List[int]) -> bytes:
-    """完整的霍夫曼编码流程：统计频率 -> 建树 -> 编码 -> 序列化码表+数据"""
+class BitWriter:
+    __slots__ = ('_buf', '_byte', '_bits')
+
+    def __init__(self):
+        self._buf: List[int] = []
+        self._byte = 0
+        self._bits = 0
+
+    def write(self, value: int, bits: int):
+        if bits <= 0:
+            return
+        mask = (1 << bits) - 1
+        value &= mask
+        remaining = bits
+        while remaining > 0:
+            free = 8 - self._bits
+            take = min(remaining, free)
+            shift = remaining - take
+            part = (value >> shift) & ((1 << take) - 1)
+            self._byte = (self._byte << take) | part
+            self._bits += take
+            remaining -= take
+            if self._bits == 8:
+                self._buf.append(self._byte)
+                self._byte = 0
+                self._bits = 0
+
+    def finish(self) -> Tuple[bytes, int]:
+        total_bits = len(self._buf) * 8 + self._bits
+        if self._bits > 0:
+            self._byte <<= (8 - self._bits)
+            self._buf.append(self._byte)
+            self._byte = 0
+            self._bits = 0
+        return bytes(self._buf), total_bits
+
+
+class BitReader:
+    def __init__(self, data: bytes, total_bits: int):
+        self._data = data
+        self._total = total_bits
+        self._pos = 0
+        self._bit = 0
+
+    def read(self) -> Optional[int]:
+        if self._pos * 8 + self._bit >= self._total:
+            return None
+        byte = self._data[self._pos]
+        value = (byte >> (7 - self._bit)) & 1
+        self._bit += 1
+        if self._bit == 8:
+            self._bit = 0
+            self._pos += 1
+        return value
+
+
+def huffman_encode_block(symbols: List[int]) -> bytes:
+    """
+    编码一个符号块（对应 LZ77 一块的 token 符号流）。
+    块内格式：
+      [码长表 (2 + MAX_SYMBOL_SPACE 字节)]
+      [总比特数 total_bits (8B, little-endian)]
+      [比特流字节 ...]
+    """
     if not symbols:
-        return struct.pack('<I', 0)
+        header = struct.pack('<H', MAX_SYMBOL_SPACE)
+        header += b'\x00' * MAX_SYMBOL_SPACE
+        header += struct.pack('<Q', 0)
+        return header
 
     freq = dict(Counter(symbols))
     tree = build_tree(freq)
-    code_table = build_code_table(tree)
+    lengths = _tree_to_code_lengths(tree)
+    code_table = _lengths_to_canonical_codes(lengths)
 
-    encoded_data, total_bits = encode_symbols(symbols, code_table)
+    bw = BitWriter()
+    for sym in symbols:
+        code, bits = code_table[sym]
+        bw.write(code, bits)
+    bitstream, total_bits = bw.finish()
 
-    header = serialize_code_table(code_table)
-    result = header + struct.pack('<Q', total_bits) + encoded_data
-    return result
+    header = _pack_code_lengths(lengths)
+    header += struct.pack('<Q', total_bits)
+    return header + bitstream
 
 
-def huffman_decode(data: bytes) -> List[int]:
-    """完整的霍夫曼解码流程：反序列化码表 -> 重建树 -> 解码数据"""
-    if len(data) < 4:
-        return []
-    (N,) = struct.unpack_from('<I', data, 0)
-    if N == 0:
-        return []
+def huffman_decode_block(data: bytes, offset: int) -> Tuple[List[int], int]:
+    """
+    从 data[offset:] 解码一个符号块。
+    返回 (symbols, 新 offset)；解析失败抛出 ValueError。
+    """
+    if offset + 2 > len(data):
+        raise ValueError("Truncated Huffman block header")
 
-    code_table, offset = deserialize_code_table(data, 0)
-    (total_bits,) = struct.unpack_from('<Q', data, offset)
-    offset += 8
-    encoded_body = data[offset:]
+    (space_size,) = struct.unpack_from('<H', data, offset)
+    if space_size == MAX_SYMBOL_SPACE:
+        if offset + 2 + MAX_SYMBOL_SPACE > len(data):
+            raise ValueError("Truncated code length table")
+        all_zero = True
+        for i in range(MAX_SYMBOL_SPACE):
+            if data[offset + 2 + i] != 0:
+                all_zero = False
+                break
+        if all_zero:
+            if offset + 2 + MAX_SYMBOL_SPACE + 8 > len(data):
+                raise ValueError("Truncated empty block total_bits")
+            (total_bits,) = struct.unpack_from('<Q', data, offset + 2 + MAX_SYMBOL_SPACE)
+            if total_bits != 0:
+                raise ValueError("Empty code table but non-zero total_bits")
+            return [], offset + 2 + MAX_SYMBOL_SPACE + 8
 
-    tree = code_table_to_tree(code_table)
-    return decode_symbols(encoded_body, total_bits, tree)
+    lengths, after_lengths = _unpack_code_lengths(data, offset)
+    if after_lengths + 8 > len(data):
+        raise ValueError("Truncated total_bits field")
+    (total_bits,) = struct.unpack_from('<Q', data, after_lengths)
+    bitstream_start = after_lengths + 8
+
+    tree = _lengths_to_decode_tree(lengths)
+
+    if tree.is_leaf():
+        sym = tree.symbol
+        stream_bytes_needed = (total_bits + 7) // 8
+        if bitstream_start + stream_bytes_needed > len(data) + 1:
+            raise ValueError("Truncated bitstream for single-symbol case")
+        symbols = [sym] * total_bits
+        return symbols, bitstream_start + stream_bytes_needed
+
+    stream_bytes_needed = (total_bits + 7) // 8
+    if bitstream_start + stream_bytes_needed > len(data) + 1:
+        raise ValueError("Truncated bitstream")
+    bitstream = data[bitstream_start:bitstream_start + stream_bytes_needed]
+
+    symbols: List[int] = []
+    node = tree
+    br = BitReader(bitstream, total_bits)
+    while True:
+        b = br.read()
+        if b is None:
+            break
+        if b == 0:
+            node = node.left
+        else:
+            node = node.right
+        if node is None:
+            raise ValueError("Invalid Huffman bitstream: fell off tree")
+        if node.is_leaf():
+            symbols.append(node.symbol)
+            node = tree
+
+    if node != tree:
+        if node.is_leaf():
+            pass
+
+    return symbols, bitstream_start + stream_bytes_needed
